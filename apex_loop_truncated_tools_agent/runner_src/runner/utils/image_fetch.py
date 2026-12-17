@@ -17,6 +17,7 @@ a reasonable upper bound for the model context budget of any vision model.
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 from dataclasses import dataclass
 from io import BytesIO
@@ -33,10 +34,16 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 # Anthropic hard-rejects any image with a dimension over 8000px, regardless
 # of how few images the request holds.
 MAX_ANTHROPIC_IMAGE_DIMENSION = 8000
+# Decode budget, checked before load; equals Pillow's default decompression-bomb limit.
+MAX_IMAGE_DECODE_PIXELS = 89_478_485
 MAX_ANTHROPIC_MANY_IMAGE_DIMENSION = 2000
 MAX_ANTHROPIC_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_ANTHROPIC_IMAGES_PER_REQUEST = 600
 MIN_ANTHROPIC_IMAGES_FOR_DOWNSCALE = 20
+_ANTHROPIC_IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG"}
+ANTHROPIC_IMAGE_OMITTED = (
+    "[Image omitted: unsupported, invalid, or exceeds image limits]"
+)
 # Rough JSON wrapper size for an image_url block excluding the base64 payload.
 _IMAGE_URL_BLOCK_OVERHEAD_BYTES = 80
 FETCH_TIMEOUT_SECONDS = 30.0
@@ -159,10 +166,9 @@ async def _fetch_streaming(
     )
 
 
-def _b64_len(raw: bytes) -> int:
-    """Length of standard base64 encoding for `raw` (no actual encode)."""
-    n = len(raw)
-    return 0 if n == 0 else 4 * ((n + 2) // 3)
+def _b64_len(size: int) -> int:
+    """Length of standard base64 encoding for `size` bytes."""
+    return 4 * ((size + 2) // 3)
 
 
 def _encode_image_under_budget(
@@ -177,7 +183,7 @@ def _encode_image_under_budget(
             buf = BytesIO()
             working.save(buf, format="PNG", optimize=True)
             raw = buf.getvalue()
-            if _b64_len(raw) <= max_b64_bytes:
+            if _b64_len(len(raw)) <= max_b64_bytes:
                 return raw, "image/png"
         working = working.convert("RGB")
 
@@ -185,7 +191,7 @@ def _encode_image_under_budget(
         buf = BytesIO()
         working.save(buf, format="JPEG", quality=quality, optimize=True)
         raw = buf.getvalue()
-        if _b64_len(raw) <= max_b64_bytes:
+        if _b64_len(len(raw)) <= max_b64_bytes:
             return raw, "image/jpeg"
 
     w, h = working.size
@@ -196,7 +202,7 @@ def _encode_image_under_budget(
         buf = BytesIO()
         resized.save(buf, format="JPEG", quality=30, optimize=True)
         raw = buf.getvalue()
-        if _b64_len(raw) <= max_b64_bytes:
+        if _b64_len(len(raw)) <= max_b64_bytes:
             return raw, "image/jpeg"
         working = resized
 
@@ -207,38 +213,47 @@ def _encode_image_under_budget(
 
 def normalize_mcp_image_for_anthropic(
     data_b64: str,
-    mime_type: str,
     *,
     downscale: bool,
     max_b64_bytes: int | None = None,
-) -> tuple[str, str]:
-    """Resize/compress MCP tool images for Anthropic tool-result embedding."""
+) -> tuple[str, str] | None:
+    """Resize/compress an allowed image, or return None if it cannot be sent."""
     limit = max_b64_bytes if max_b64_bytes is not None else MAX_IMAGE_BYTES
-    try:
-        raw = base64.b64decode(data_b64, validate=True)
-    except Exception:
-        return data_b64, mime_type
+    if limit <= 0 or len(data_b64) > _b64_len(MAX_IMAGE_BYTES):
+        return None
 
     try:
-        img = Image.open(BytesIO(raw))
-        img.load()
-    except Exception:
-        return data_b64, mime_type
+        raw = base64.b64decode(data_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if len(raw) > MAX_IMAGE_BYTES:
+        return None
+
+    mime_type = _sniff_image_mime(raw)
+    if mime_type is None or mime_type not in _ANTHROPIC_IMAGE_FORMATS:
+        return None
 
     max_dim = (
         MAX_ANTHROPIC_MANY_IMAGE_DIMENSION
         if downscale
         else MAX_ANTHROPIC_IMAGE_DIMENSION
     )
-    changed = False
-    if max(img.size) > max_dim:
-        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-        changed = True
 
-    if len(data_b64) <= limit and not changed:
-        return data_b64, mime_type
+    try:
+        with Image.open(BytesIO(raw), formats=[_ANTHROPIC_IMAGE_FORMATS[mime_type]]) as img:
+            if img.width * img.height > MAX_IMAGE_DECODE_PIXELS:
+                return None
+            img.load()
+            if max(img.size) > max_dim:
+                img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            elif len(data_b64) <= limit:
+                return data_b64, mime_type
+            encoded, mime = _encode_image_under_budget(img, max_b64_bytes=limit)
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return None
 
-    encoded, mime = _encode_image_under_budget(img, max_b64_bytes=limit)
+    if _b64_len(len(encoded)) > limit:
+        return None
     return base64.b64encode(encoded).decode("ascii"), mime
 
 
@@ -415,14 +430,18 @@ def apply_anthropic_image_policy(
         if parsed is None:
             logger.debug("apply_anthropic_image_policy: skipping non-data image_url")
             continue
-        mime, data_b64 = parsed
-        out_b64, out_mime = normalize_mcp_image_for_anthropic(
+        _, data_b64 = parsed
+        normalized = normalize_mcp_image_for_anthropic(
             data_b64,
-            mime,
             downscale=downscale_all,
             max_b64_bytes=per_image_b64,
         )
-        image_url["url"] = f"data:{out_mime};base64,{out_b64}"
+        if normalized is None:
+            slot.block.clear()
+            slot.block.update(type="text", text=ANTHROPIC_IMAGE_OMITTED)
+        else:
+            out_b64, out_mime = normalized
+            image_url["url"] = f"data:{out_mime};base64,{out_b64}"
 
     return copied
 
