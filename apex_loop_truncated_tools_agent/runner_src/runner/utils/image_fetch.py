@@ -34,7 +34,8 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 # Anthropic hard-rejects any image with a dimension over 8000px, regardless
 # of how few images the request holds.
 MAX_ANTHROPIC_IMAGE_DIMENSION = 8000
-MAX_ANTHROPIC_IMAGE_PIXELS = MAX_ANTHROPIC_IMAGE_DIMENSION**2
+# Decode budget, checked before load; equals Pillow's default decompression-bomb limit.
+MAX_IMAGE_DECODE_PIXELS = 89_478_485
 MAX_ANTHROPIC_MANY_IMAGE_DIMENSION = 2000
 MAX_ANTHROPIC_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_ANTHROPIC_IMAGES_PER_REQUEST = 600
@@ -240,7 +241,7 @@ def normalize_mcp_image_for_anthropic(
 
     try:
         with Image.open(BytesIO(raw), formats=[_ANTHROPIC_IMAGE_FORMATS[mime_type]]) as img:
-            if img.width * img.height > MAX_ANTHROPIC_IMAGE_PIXELS:
+            if img.width * img.height > MAX_IMAGE_DECODE_PIXELS:
                 return None
             img.load()
             if max(img.size) > max_dim:

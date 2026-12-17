@@ -10,8 +10,8 @@ from runner.utils import image_fetch
 from runner.utils.mcp import content_blocks_to_messages
 
 
-def image_data(fmt: str, size: tuple[int, int] = (32, 32)) -> str:
-    with Image.new("RGB", size) as image, BytesIO() as encoded:
+def image_data(fmt: str, size: tuple[int, int] = (32, 32), mode: str = "RGB") -> str:
+    with Image.new(mode, size) as image, BytesIO() as encoded:
         image.save(encoded, format=fmt)
         return base64.b64encode(encoded.getvalue()).decode("ascii")
 
@@ -63,6 +63,14 @@ def test_oversized_input_does_not_reach_pillow(monkeypatch, raw: bytes) -> None:
 
 def test_pixel_limit_is_enforced_before_loading(monkeypatch) -> None:
     data = image_data("PNG")
-    monkeypatch.setattr(image_fetch, "MAX_ANTHROPIC_IMAGE_PIXELS", 32 * 32 - 1)
+    monkeypatch.setattr(image_fetch, "MAX_IMAGE_DECODE_PIXELS", 32 * 32 - 1)
     with patch.object(PngImagePlugin.PngImageFile, "load", side_effect=AssertionError):
         assert image_fetch.normalize_mcp_image_for_anthropic(data, downscale=False) is None
+
+
+def test_image_just_over_dimension_limit_is_resized() -> None:
+    data = image_data("PNG", (8192, 8192), mode="L")
+    normalized = image_fetch.normalize_mcp_image_for_anthropic(data, downscale=False)
+    assert normalized is not None
+    with Image.open(BytesIO(base64.b64decode(normalized[0]))) as resized:
+        assert resized.size == (8000, 8000)
