@@ -14,7 +14,10 @@ from loguru import logger
 from mcp.types import ContentBlock, ImageContent, TextContent
 
 from runner.agents.models import LitellmInputMessage
-from runner.utils.image_fetch import normalize_mcp_image_for_anthropic
+from runner.utils.image_fetch import (
+    ANTHROPIC_IMAGE_OMITTED,
+    normalize_mcp_image_for_anthropic,
+)
 
 # Grace period (seconds) to wait for a shielded MCP tool call to finish
 # after the primary timeout expires, before forcibly cancelling it.
@@ -302,11 +305,14 @@ def content_blocks_to_messages(
             case ImageContent():
                 block = ImageContent.model_validate(content_block)
                 if supports_image_tool_results:
-                    data_b64, mime = normalize_mcp_image_for_anthropic(
+                    normalized = normalize_mcp_image_for_anthropic(
                         block.data,
-                        block.mimeType,
                         downscale=downscale_images,
                     )
+                    if normalized is None:
+                        text_contents.append(ANTHROPIC_IMAGE_OMITTED)
+                        continue
+                    data_b64, mime = normalized
                     data_uri = f"data:{mime};base64,{data_b64}"
                 else:
                     data_uri = f"data:{block.mimeType};base64,{block.data}"
